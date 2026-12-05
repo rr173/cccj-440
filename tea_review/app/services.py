@@ -1030,6 +1030,7 @@ class Service:
                          auth["id"]))
                 else:
                     # already投料: facts kept, finished goods into recheck
+                    recheck_batch_ids = []
                     for pb in produced:
                         self.conn.execute(
                             "UPDATE production_batches SET status='in_recheck' "
@@ -1041,6 +1042,11 @@ class Service:
                                VALUES (?,?,'open',?,?)""",
                             (correction_id, pb["id"],
                              f"含来源被纠错的原料批 {batch['code']}", now))
+                        recheck_batch_ids.append(pb["id"])
+                    # 成品复核：散货立即退出配货范围，含该批的已拣包整包
+                    # 暂扣，并按当前库存重新判断待拣领用申请。
+                    from .requisition import after_recheck_batches_opened
+                    after_recheck_batches_opened(self.conn, recheck_batch_ids)
 
             # 2) supplementary review round for all sealed samples containing
             #    the corrected batch (new relationship, new blind ordering)
@@ -1108,20 +1114,38 @@ class Service:
 
     def resolve_recheck(self, user, recheck_id: int, note: str = "") -> dict:
         require_role(user, "admin")
-        item = self._get("recheck_items", recheck_id)
-        if item["status"] != "open":
-            raise conflict("recheck item already resolved")
-        self.conn.execute(
-            """UPDATE recheck_items SET status='resolved', note=?, resolved_at=?
-               WHERE id=?""",
-            ((item["note"] or "") + f" | 复核结论: {note}", utcnow(), recheck_id))
-        remaining = self._row(
-            "SELECT COUNT(*) c FROM recheck_items WHERE production_batch_id=? "
-            "AND status='open'", (item["production_batch_id"],))["c"]
-        if remaining == 0:
+        # Serialize with requisition / settlement writes so the hold release
+        # and the re-judgement of waiting requests share one total order.
+        WRITE_LOCK.acquire()
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            item = self._get("recheck_items", recheck_id)
+            if item["status"] != "open":
+                raise conflict("recheck item already resolved")
             self.conn.execute(
-                "UPDATE production_batches SET status='normal' WHERE id=?",
-                (item["production_batch_id"],))
+                """UPDATE recheck_items SET status='resolved', note=?,
+                     resolved_at=? WHERE id=?""",
+                ((item["note"] or "") + f" | 复核结论: {note}", utcnow(),
+                 recheck_id))
+            restored_batch_ids: list[int] = []
+            remaining = self._row(
+                "SELECT COUNT(*) c FROM recheck_items WHERE production_batch_id=? "
+                "AND status='open'", (item["production_batch_id"],))["c"]
+            if remaining == 0:
+                self.conn.execute(
+                    "UPDATE production_batches SET status='normal' WHERE id=?",
+                    (item["production_batch_id"],))
+                restored_batch_ids.append(item["production_batch_id"])
+            # 复核结束：暂扣包在其涉及批次全部结束后恢复，按当前库存重判
+            # 待拣领用申请。
+            from .requisition import after_recheck_batches_resolved
+            after_recheck_batches_resolved(self.conn, restored_batch_ids)
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            WRITE_LOCK.release()
         return dict(self._get("recheck_items", recheck_id))
 
     # ----- views --------------------------------------------------------------

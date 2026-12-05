@@ -17,6 +17,7 @@ from typing import Callable, Optional
 from . import db
 from .services import ApiError, Service
 from .settlement import SettlementService
+from .requisition import RequisitionService
 
 Handler = Callable[["ApiHandler", dict, dict], object]
 
@@ -93,6 +94,21 @@ ROUTES: list[tuple[str, re.Pattern, str, Optional[tuple[str, ...]]]] = [
 
     ("GET", r"/settlement/workshops$", "settle_workshops", ("admin",)),
     ("GET", r"/my/settlement$", "settle_my", ("submitter",)),
+
+    # ----- 门店试饮领用（tea requisition，全部仅 admin） -------------------
+    ("POST", r"/requisitions$", "requisition_register", ("admin",)),
+    ("GET", r"/requisitions$", "requisition_list", ("admin",)),
+    ("GET", r"/requisitions/suggestions$", "requisition_suggestions",
+     ("admin",)),
+    ("GET", r"/requisitions/(\d+)$", "requisition_detail", ("admin",)),
+    ("POST", r"/requisitions/(\d+)/cancel$", "requisition_cancel",
+     ("admin",)),
+    ("POST", r"/requisitions/(\d+)/picks$", "requisition_pick", ("admin",)),
+    ("GET", r"/pick-packages$", "pick_list", ("admin",)),
+    ("GET", r"/pick-returns$", "pick_returns", ("admin",)),
+    ("GET", r"/shipments$", "shipment_list", ("admin",)),
+    ("POST", r"/pick-packages/(\d+)/return$", "pick_return", ("admin",)),
+    ("POST", r"/pick-packages/(\d+)/ship$", "pick_ship", ("admin",)),
 ]
 
 
@@ -394,6 +410,58 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return st.workshop_reconciliation(user)
             if name == "settle_my":
                 return st.my_settlement(user)
+
+        # ----- 门店试饮领用（tea requisition） ------------------------------
+        if name.startswith("requisition_") or name in (
+                "pick_list", "pick_returns", "shipment_list",
+                "pick_return", "pick_ship"):
+            rq = RequisitionService(svc.conn)
+            if name == "requisition_register":
+                body_fields(body, "request_no", "shop_name",
+                            "required_weight_g", "accepted_batch_ids")
+                return rq.register_request(
+                    user,
+                    request_no=body["request_no"],
+                    shop_name=body["shop_name"],
+                    required_weight_g=body["required_weight_g"],
+                    accepted_batch_ids=body["accepted_batch_ids"],
+                    request_id=request_id, note=body.get("note", ""))
+            if name == "requisition_list":
+                return rq.list_requests(user, status=query.get("status"))
+            if name == "requisition_suggestions":
+                return rq.suggestions(user)
+            if name == "requisition_detail":
+                return rq.request_detail(user, ids[0])
+            if name == "requisition_cancel":
+                return rq.cancel_request(
+                    user, request_pk=ids[0], request_id=request_id,
+                    reason=body.get("reason", ""))
+            if name == "requisition_pick":
+                body_fields(body, "lines")
+                return rq.pick(
+                    user, request_pk=ids[0], lines=body["lines"],
+                    pick_no=body.get("pick_no"), request_id=request_id)
+            if name == "pick_list":
+                return rq.list_packages(
+                    user,
+                    request_pk=int(query["request_id"])
+                    if query.get("request_id") else None,
+                    status=query.get("status"))
+            if name == "pick_returns":
+                return rq.list_returns(
+                    user,
+                    package_id=int(query["package_id"])
+                    if query.get("package_id") else None)
+            if name == "shipment_list":
+                return rq.list_shipments(user)
+            if name == "pick_return":
+                return rq.return_package(
+                    user, package_id=ids[0], request_id=request_id,
+                    reason=body.get("reason", ""))
+            if name == "pick_ship":
+                return rq.ship_package(
+                    user, package_id=ids[0], request_id=request_id,
+                    note=body.get("note", ""))
 
         raise ApiError(500, "internal_error", f"unhandled route {name}")
 

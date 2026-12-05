@@ -157,6 +157,106 @@ GET  /my/settlement                  # submitter：仅本作坊的分账销售�
 仅 `submitter` 且服务层强制只返回本人作坊；`reviewer` 访问任何结算接口均 403
 （`production` 角色亦无结算权限）。
 
+## 门店试饮领用（Tea requisition）
+
+站务按申请号为合作门店的试饮活动配正式生产批的茶。实现位于
+`app/requisition.py`（`RequisitionService`），写事务同样走
+`app/tx.py` 的进程写锁 + `BEGIN IMMEDIATE`，与代销、复核共用一个串行化顺序。
+
+### 配货规则
+
+- 站务登记申请号、门店、所需重量（毫克精度）和该门店**接受的正式生产批**
+  （可多个，可跨批凑足一单）。待拣申请按**登记先后**（id 顺序）优先保障。
+- 一单能配齐的判据是：在能**同时足额满足此前已选申请**的前提下，本单也能
+  满足；否则列为缺货等待，继续判断后面的申请。可以改配仍待拣的申请来腾出
+  指定批次（早单换批保后单）。可行性是「申请—批次」二分图的**最大流**问题，
+  由确定性 Edmonds-Karp（`max_flow_suggestion`）判定并给出一份让所有当前
+  可配单**同时配齐**的批次重量建议。
+- 拣货、退回、交运、复核打开/结束、代销登记、取消后，都会按当前库存重新
+  判断全部待拣单（`refresh_open_requests`）。
+
+### 拣货 / 退回 / 交运
+
+- 库房对一张**可配单**报拣货号和实际拣出的批次重量。拣货必须足额
+  （合计 = 申请重量）、只用该单接受的批次，且拣完后**其余原本可配的申请
+  仍能同时配齐**；配法可以不同于建议。拣好的茶立即离开散货，不能再充作
+  别单的货，实际拣货明细永久保留（`pick_package_lines`）。
+- 库房可按拣货单**整包退回散货**，申请按**原登记顺序**重新等候；也可
+  **确认交运**，一单只交运一次。交运后保留门店、拣货号和实际批次重量
+  （`ship_records` + 明细）。历史拣货包、退回记录、交运记录均可查。
+
+### 成品复核联动（复用既有复核流程）
+
+- 成品批进入复核（`correct_source` 使已投料批 `in_recheck`）后，其**散货
+  立即退出领用配货范围**；含该批的已拣包**整包暂扣**，直到包内涉及的
+  **所有**批次都结束复核才恢复。
+- 暂扣期间仍可整包退回；包内各批退回散货后，仍按**各自的复核状态**决定
+  能否重新参与配货（复核中的批次对领用仍不可用）。复核开始、结束以及
+  退回后都按当前库存重判待拣单；已交运的单照原样保留。
+
+### 与代销共用同一份成品重量
+
+- 一个成品批对领用的散货可用量 =
+  `批重 − 代销累计实销 − 在包(待交运/暂扣)重量 − 已交运重量`；
+  同一份茶从拣好到交运只扣一次（退回后重新成为散货）。
+- 代销登记额外校验：**不得挪用已拣茶**（不能超过散货余量），也**不得使
+  任何当前可配领用单变为缺货**；允许先改配待拣申请腾出余量，再登记代销。
+  原代销分账、退款规则不变，领用不记货款。
+
+### 门禁、幂等与持久化
+
+- 领用全部入口（含读接口）仅 `admin`；其他角色 403。新增写请求均接受
+  请求编号（body `request_id` 或 `Idempotency-Key`/`X-Request-Id` 头）：
+  同号同内容重放返回首次结果，同号改内容 409。全部状态在 SQLite，
+  重启后可继续办理与核对；并发的拣货/退回/交运/复核/代销等价于某个
+  完整先后顺序。
+
+### 领用 HTTP 接口（前缀 `/api/v1`，全部需 `admin`）
+
+```
+# 申请与配货
+POST /requisitions                 # {request_id?, request_no, shop_name,
+                                   #  required_weight_g, accepted_batch_ids:[id], note?}
+GET  /requisitions                 # ?status=waiting|allocatable|picked|held|shipped|canceled
+GET  /requisitions/{id}            # 含接受批次、在途包、交运信息
+GET  /requisitions/suggestions     # 所有当前可配单同时配齐的批次重量建议 + 散货余量
+POST /requisitions/{id}/cancel     # {request_id?, reason?} 仅待拣(可配/缺货)可取消
+
+# 拣货 / 退回 / 交运
+POST /requisitions/{id}/picks      # {request_id?, pick_no?, lines:[{production_batch_id, weight_g}]}
+POST /pick-packages/{id}/return    # {request_id?, reason?}
+POST /pick-packages/{id}/ship      # {request_id?, note?}
+GET  /pick-packages                # ?request_id= &status=picked|held|returned|shipped
+GET  /pick-returns                 # ?package_id=
+GET  /shipments                    # 全部交运记录（门店、拣货号、实际批次重量）
+```
+
+### 调用示例与测试
+
+```bash
+# 可运行的端到端 HTTP 业务示例（内存起服务 + 临时库，打印全过程并断言）
+python3 -m tea_review.requisition_demo
+
+# curl 版完整调用脚本（先按脚本头部注释启动服务）
+bash tea_review/examples/requisition_curl.sh
+
+# 领用专项测试（服务层 24 个 + 真实 HTTP 4 个，含早单换批保后单、
+# 复核打开暂扣、多批全部结束才恢复、复核-代销联动、并发与重启）
+python3 -m unittest tea_review.tests.test_requisition \
+                    tea_review.tests.test_requisition_http -v
+```
+
+两个头号业务过程（测试 `AllocationTests.test_01_*`、
+`RecheckTests.test_01_*` 与 HTTP `RequisitionHttpTests.test_02/test_03`）：
+
+1. **早单换批保住后单**：R1 接受 P1/P2、R2 只接受 P1，各需 800g。建议把
+   P1 的 800g 全留给 R2，R1 改由 P2（为主）配齐；想把 R1 全从 P1 拣会
+   409。R3 只接受 P2 时库存不足，列为缺货等待。
+2. **复核打开时已拣包处理**：拣好含 P1 的包后对 P1 开复核 → 该批散货退出
+   配货、拣货包与申请整包 `held`、不能交运；暂扣期可整包退回（申请重新
+   等候），复核结束后包恢复/退回的散货重新可配。
+
+
 ### 调用示例与测试
 
 ```bash
@@ -222,13 +322,20 @@ POST /payment-instructions GET /payment-instructions GET /payment-instructions/{
 POST /bank-receipts       GET /bank-receipts
 POST /payment-instruction-items/{id}/cancel
 GET  /settlement/workshops               GET /my/settlement
+
+# 门店试饮领用（详见下文「门店试饮领用」一节，全部仅 admin）
+POST /requisitions            GET /requisitions
+GET  /requisitions/suggestions  GET /requisitions/{id}
+POST /requisitions/{id}/cancel  POST /requisitions/{id}/picks
+GET  /pick-packages  GET /pick-returns  GET /shipments
+POST /pick-packages/{id}/return  POST /pick-packages/{id}/ship
 ```
 
 ## 测试
 
-共 38 个测试：既有 17 个（服务层规则 + 真实 HTTP 端到端含重启），
-新增结算专项 21 个（`test_settlement.py` 17 个服务层、
-`test_settlement_http.py` 4 个 HTTP）。
+共 66 个测试：既有评审 17 个、代销结算 21 个（`test_settlement.py` 17 个
+服务层、`test_settlement_http.py` 4 个 HTTP），新增门店试饮领用 28 个
+（`test_requisition.py` 24 个服务层、`test_requisition_http.py` 4 个 HTTP）。
 
 ```bash
 python3 -m unittest discover -s tea_review/tests -v
@@ -236,6 +343,10 @@ python3 -m unittest discover -s tea_review/tests -v
 # 只跑代销结算专项
 python3 -m unittest tea_review.tests.test_settlement \
                     tea_review.tests.test_settlement_http -v
+
+# 只跑门店试饮领用专项
+python3 -m unittest tea_review.tests.test_requisition \
+                    tea_review.tests.test_requisition_http -v
 ```
 
 ## 目录
@@ -245,19 +356,24 @@ tea_review/
 ├── run.py                     # 入口
 ├── __main__.py
 ├── seed_demo.py               # 评审主流程端到端演示（服务层）
-├── settlement_demo.py        # 代销结算 HTTP 调用示例（含头号业务过程断言）
+├── settlement_demo.py         # 代销结算 HTTP 调用示例（含头号业务过程断言）
+├── requisition_demo.py        # 门店试饮领用 HTTP 调用示例（早单换批/复核暂扣）
 ├── examples/
-│   └── settlement_curl.sh     # 结算接口 curl 调用脚本（可直接运行）
+│   ├── settlement_curl.sh     # 结算接口 curl 调用脚本（可直接运行）
+│   └── requisition_curl.sh    # 领用接口 curl 调用脚本（可直接运行）
 ├── app/
-│   ├── db.py                  # SQLite schema、迁移、口令哈希（含结算全部表）
+│   ├── db.py                  # SQLite schema、迁移、口令哈希（含结算/领用全部表）
 │   ├── tx.py                  # 进程写锁 + BEGIN IMMEDIATE 串行事务
-│   ├── services.py            # 评审业务规则（事务、过账、排名、冻结、纠错）
-│   ├── settlement.py         # 代销结算：分账算法、幂等、指令/回单/撤销、对账
+│   ├── services.py            # 评审业务规则（事务、过账、排名、冻结、纠错/复核）
+│   ├── settlement.py          # 代销结算：分账算法、幂等、指令/回单/撤销、对账
+│   ├── requisition.py         # 门店领用：最大流配货、拣货/退回/交运、复核暂扣、共用重量
 │   └── server.py              # 标准库 HTTP 路由与角色门禁
 └── tests/
     ├── helpers.py
     ├── test_services.py          # 14 个既有服务层测试
     ├── test_http.py              # 3 个既有 HTTP 端到端测试（含重启持久化）
     ├── test_settlement.py        # 17 个结算服务层测试（分账/幂等/并发/重启）
-    └── test_settlement_http.py   # 4 个结算 HTTP 测试（门禁/幂等/头号场景/并发）
+    ├── test_settlement_http.py   # 4 个结算 HTTP 测试（门禁/幂等/头号场景/并发）
+    ├── test_requisition.py       # 24 个领用服务层测试（最大流/拣货/退回/复核/共用重量/并发/重启）
+    └── test_requisition_http.py  # 4 个领用 HTTP 测试（门禁/幂等/早单换批/复核暂扣含重启）
 ```

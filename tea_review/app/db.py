@@ -353,6 +353,97 @@ CREATE TABLE IF NOT EXISTS instruction_cancellations (
 );
 CREATE INDEX IF NOT EXISTS idx_cancellations_item
     ON instruction_cancellations(item_id);
+
+-- =====================================================================
+-- 门店试饮领用（tea requisition）
+-- 站务按申请号登记门店领用申请，库房按拣货号拣货/退回/交运。
+-- 领用与代销共用同一份成品重量：散货可用量 = 批重 - 代销实销 -
+-- 在包（待交运/暂扣）- 已交运；同一份茶从拣好到交运只扣一次。
+-- 重量一律整数毫克（mg）。
+-- =====================================================================
+
+-- 领用申请：按登记先后（id 顺序）参与贪心配货。
+-- status: waiting(缺货等待) | allocatable(可配) | picked(已拣待交运)
+--       | held(复核暂扣) | shipped(已交运) | canceled(已取消)
+CREATE TABLE IF NOT EXISTS requisition_requests (
+    id            INTEGER PRIMARY KEY,
+    request_no    TEXT NOT NULL UNIQUE,                -- 申请号
+    shop_name     TEXT NOT NULL,                       -- 门店
+    required_mg   INTEGER NOT NULL,                    -- 所需重量（毫克，正数）
+    status        TEXT NOT NULL DEFAULT 'waiting',
+    note          TEXT,
+    created_at    TEXT NOT NULL,
+    canceled_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_requisitions_status
+    ON requisition_requests(status);
+
+-- 申请接受的正式生产批（一单可接受多个批次，可跨批凑足）。
+CREATE TABLE IF NOT EXISTS requisition_accepted_batches (
+    id                  INTEGER PRIMARY KEY,
+    request_id          INTEGER NOT NULL
+        REFERENCES requisition_requests(id),
+    production_batch_id INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    UNIQUE(request_id, production_batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_req_accepted_batch
+    ON requisition_accepted_batches(production_batch_id);
+
+-- 拣货单（一个物理茶包）：一张申请同时至多一个在途包。
+-- status: picked(拣好待交运) | held(复核暂扣) | returned(整包退回) | shipped(已交运)
+CREATE TABLE IF NOT EXISTS pick_packages (
+    id          INTEGER PRIMARY KEY,
+    pick_no     TEXT NOT NULL UNIQUE,                  -- 拣货号
+    request_id  INTEGER NOT NULL REFERENCES requisition_requests(id),
+    shop_name   TEXT NOT NULL,                         -- 门店快照
+    status      TEXT NOT NULL DEFAULT 'picked',
+    request_id_ref TEXT,                               -- 登记时请求编号（审计）
+    created_at  TEXT NOT NULL,
+    returned_at TEXT,
+    shipped_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_picks_request ON pick_packages(request_id);
+CREATE INDEX IF NOT EXISTS idx_picks_status ON pick_packages(status);
+
+-- 拣货明细：实际拣出的成品批重量（足额，毫克正数），永久保留。
+CREATE TABLE IF NOT EXISTS pick_package_lines (
+    id                  INTEGER PRIMARY KEY,
+    package_id          INTEGER NOT NULL
+        REFERENCES pick_packages(id),
+    production_batch_id INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    amount_mg           INTEGER NOT NULL,
+    UNIQUE(package_id, production_batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pick_lines_batch
+    ON pick_package_lines(production_batch_id);
+
+-- 整包退回记录：退回后申请按原登记顺序重新等候配货。
+CREATE TABLE IF NOT EXISTS pick_returns (
+    id          INTEGER PRIMARY KEY,
+    package_id  INTEGER NOT NULL REFERENCES pick_packages(id),
+    request_id  INTEGER NOT NULL REFERENCES requisition_requests(id),
+    pick_no     TEXT NOT NULL,
+    reason      TEXT,
+    request_id_ref TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pick_returns_package ON pick_returns(package_id);
+
+-- 交运记录：一单只交运一次；保留门店、拣货号与实际批次重量（明细仍在
+-- pick_package_lines，包状态为 shipped）。
+CREATE TABLE IF NOT EXISTS ship_records (
+    id          INTEGER PRIMARY KEY,
+    package_id  INTEGER NOT NULL UNIQUE
+        REFERENCES pick_packages(id),
+    request_id  INTEGER NOT NULL UNIQUE
+        REFERENCES requisition_requests(id),
+    pick_no     TEXT NOT NULL,
+    shop_name   TEXT NOT NULL,
+    request_id_ref TEXT,
+    shipped_at  TEXT NOT NULL
+);
 """
 
 

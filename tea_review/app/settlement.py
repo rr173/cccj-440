@@ -693,6 +693,10 @@ class SettlementService:
                     f"{mg_to_grams(used_mg + sold_mg)} g 超过批重 "
                     f"{mg_to_grams(pb['total_mg'])} g（退款不恢复可售重量）"
                 )
+            # 领用与代销共用同一份成品重量：代销登记不得挪用已拣/已交运的
+            # 茶，也不得使任何当前可配的领用申请变为缺货（允许改配腾余量）。
+            from .requisition import sale_admissibility
+            sale_admissibility(self.conn, pb["id"], sold_mg)
             cur = self.conn.execute(
                 """INSERT INTO consignment_sales(sale_no, production_batch_id,
                      sold_mg, received_cents, request_id, note, created_at)
