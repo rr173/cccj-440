@@ -1,0 +1,2 @@
+# No third-party dependencies: Python 3.11 standard library only
+# (http.server, sqlite3, hashlib, secrets, json, ...)
