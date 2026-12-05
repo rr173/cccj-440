@@ -70,6 +70,7 @@ from .services import (
     parse_grams_to_mg,
     require_role,
 )
+from .stocktake import record_movements, stocktake_adjustment_map
 from .tx import immediate_transaction
 
 # Requisition lifecycle.
@@ -291,6 +292,9 @@ class RequisitionService:
                    GROUP BY ppl.production_batch_id""",
                 (PKG_SHIPPED,))
         }
+        # Posted stocktake differences shift only the batch's loose account and
+        # therefore feed every allocation / consignment availability check.
+        adjustments = stocktake_adjustment_map(self.conn)
         avail: dict[int, int] = {}
         for r in rows:
             if apply_recheck and r["status"] == "in_recheck":
@@ -299,7 +303,8 @@ class RequisitionService:
             free = (r["total_mg"]
                     - sold.get(r["id"], 0)
                     - held.get(r["id"], 0)
-                    - shipped.get(r["id"], 0))
+                    - shipped.get(r["id"], 0)
+                    + adjustments.get(r["id"], 0))
             if free < 0:
                 raise ApiError(500, "internal_error",
                                f"成品批 {r['id']} 重量账出现负数")
@@ -648,6 +653,14 @@ class RequisitionService:
                     """INSERT INTO pick_package_lines(package_id,
                          production_batch_id, amount_mg) VALUES (?,?,?)""",
                     (package_id, bid, mg))
+            # Acceptance-order journal: picking moves the line weights out of
+            # bulk as one complete entry (used by stocktake intervals).
+            record_movements(
+                self.conn, "pick", f"pick_package:{package_id}",
+                [(bid, -mg) for bid, mg in parsed],
+                request_id=request_id,
+                detail={"pick_no": no, "request_no": row["request_no"],
+                        "shop_name": row["shop_name"]})
             self.conn.execute(
                 "UPDATE requisition_requests SET status=? WHERE id=?",
                 (STATUS_PICKED, row["id"]))
@@ -678,12 +691,20 @@ class RequisitionService:
             self.conn.execute(
                 "UPDATE pick_packages SET status=?, returned_at=? WHERE id=?",
                 (PKG_RETURNED, utcnow(), pkg["id"]))
-            self.conn.execute(
+            ret_cur = self.conn.execute(
                 """INSERT INTO pick_returns(package_id, request_id, pick_no,
                      reason, request_id_ref, created_at)
                    VALUES (?,?,?,?,?,?)""",
                 (pkg["id"], req["id"], pkg["pick_no"], reason or "",
                  request_id or None, utcnow()))
+            return_id = ret_cur.lastrowid
+            # Whole-package return restores every line to bulk as one entry.
+            record_movements(
+                self.conn, "package_return", f"pick_return:{return_id}",
+                [(ln["production_batch_id"], ln["amount_mg"])
+                 for ln in self._package_lines(pkg["id"])],
+                request_id=request_id,
+                detail={"pick_no": pkg["pick_no"], "reason": reason or ""})
             # The request re-enters the waiting queue in its ORIGINAL order
             # (its id never changes); each returned line's batch is bulk
             # again subject to that batch's own recheck state.

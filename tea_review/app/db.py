@@ -444,6 +444,127 @@ CREATE TABLE IF NOT EXISTS ship_records (
     request_id_ref TEXT,
     shipped_at  TEXT NOT NULL
 );
+
+-- =====================================================================
+-- 散茶盘点（stocktake）
+-- 不停业盘点：站务用盘点号选定已生产批次与两名不同称量人员；两人各自为
+-- 每个批次取开始号/结束号并报一次整数毫克实称重量。两次独立称量的候选
+-- 差额交集唯一且修正后当前散茶不为负时，整轮才过账，只调整该批散茶。
+-- =====================================================================
+
+-- 全局受理顺序日志：取号、出入账（拣走/退回/代销实销）、盘点过账等完整
+-- 操作各追加一行；seq 即服务按完整操作受理的全局先后（AUTOINCREMENT 在
+-- 进程写锁 + BEGIN IMMEDIATE 串行事务内赋值，等价于某个完整先后顺序）。
+-- delta_mg 是该操作对 batch_id 这批散茶的带符号变动（毫克）；取号/报数等
+-- 不改变散茶的操作 delta_mg=0。同一逻辑操作跨多批次时按批次写多行、共用
+-- op_ref（如 pick_package:12）。
+CREATE TABLE IF NOT EXISTS op_journal (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_kind     TEXT NOT NULL,        -- stocktake_ticket_start|..._end|
+                                      -- stocktake_reading|stocktake_round_*|
+                                      -- pick|package_return|consignment_sale|
+                                      -- stocktake_adjust
+    op_ref      TEXT,                 -- 逻辑操作分组键
+    batch_id    INTEGER,              -- 关联的正式生产批（散茶批次）
+    delta_mg    INTEGER NOT NULL DEFAULT 0,
+    request_id  TEXT,
+    detail_json TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_op_journal_batch ON op_journal(batch_id, seq);
+CREATE INDEX IF NOT EXISTS idx_op_journal_ref ON op_journal(op_ref);
+
+-- 盘点轮次（盘点号）。status: open(未结) | posted(整轮过账结案) | canceled(作废)
+-- 同一批次不能同时出现在两个 open 轮次（服务层在串行写事务内校验）。
+CREATE TABLE IF NOT EXISTS stocktake_rounds (
+    id            INTEGER PRIMARY KEY,
+    round_no      TEXT NOT NULL UNIQUE,          -- 盘点号
+    status        TEXT NOT NULL DEFAULT 'open',
+    note          TEXT,
+    created_by    INTEGER REFERENCES users(id),
+    request_id    TEXT,
+    created_at    TEXT NOT NULL,
+    posted_at     TEXT,
+    canceled_at   TEXT,
+    cancel_reason TEXT,
+    post_json     TEXT                             -- 过账时冻结的完整判断/回执
+);
+
+-- 轮次指定的已生产批次（一轮可多批）。
+CREATE TABLE IF NOT EXISTS stocktake_round_batches (
+    id                   INTEGER PRIMARY KEY,
+    round_id             INTEGER NOT NULL
+        REFERENCES stocktake_rounds(id),
+    production_batch_id  INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    created_at           TEXT NOT NULL,
+    verdict              TEXT,   -- incomplete|contradiction|ambiguous|unique|negative
+    common_diff_mg       INTEGER,
+    judgment_json        TEXT,   -- 过账时冻结的该批完整判断依据
+    posted_diff_mg       INTEGER,
+    posted_at            TEXT,
+    UNIQUE(round_id, production_batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_st_round_batch_pb
+    ON stocktake_round_batches(production_batch_id);
+
+-- 盘点指派：一轮 × 一批 × 一名称量人员；每批恰有两名不同称量人员各一行。
+CREATE TABLE IF NOT EXISTS stocktake_assignments (
+    id                   INTEGER PRIMARY KEY,
+    round_id             INTEGER NOT NULL REFERENCES stocktake_rounds(id),
+    round_batch_id       INTEGER NOT NULL
+        REFERENCES stocktake_round_batches(id),
+    production_batch_id  INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    weigher_id           INTEGER NOT NULL REFERENCES users(id),
+    start_ticket_id      INTEGER,
+    end_ticket_id        INTEGER,
+    reading_mg           INTEGER,                -- 实称全部散茶重量，整数毫克，可为 0
+    reading_at           TEXT,
+    reading_request_id   TEXT,
+    created_at           TEXT NOT NULL,
+    UNIQUE(round_id, production_batch_id, weigher_id)
+);
+CREATE INDEX IF NOT EXISTS idx_st_assign_weigher
+    ON stocktake_assignments(weigher_id);
+CREATE INDEX IF NOT EXISTS idx_st_assign_round
+    ON stocktake_assignments(round_id);
+
+-- 取号记录：一名称量人员对一个指派（同一人/同一轮/同一批）各取一次开始号、
+-- 一次结束号；op_seq 指向 op_journal.seq，是区间还原的先后坐标。
+CREATE TABLE IF NOT EXISTS stocktake_tickets (
+    id                   INTEGER PRIMARY KEY,
+    assignment_id        INTEGER NOT NULL
+        REFERENCES stocktake_assignments(id),
+    round_id             INTEGER NOT NULL REFERENCES stocktake_rounds(id),
+    production_batch_id  INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    weigher_id           INTEGER NOT NULL REFERENCES users(id),
+    kind                 TEXT NOT NULL,           -- start|end
+    ticket_no            TEXT NOT NULL UNIQUE,   -- 服务发放的取号号码
+    op_seq               INTEGER NOT NULL,
+    request_id           TEXT,
+    created_at           TEXT NOT NULL,
+    UNIQUE(assignment_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_st_ticket_round_batch
+    ON stocktake_tickets(round_id, production_batch_id);
+
+-- 盘点过账差额：整轮过账时每批一行，只调整该批散茶；原生产重量、拣退运、
+-- 代销单据均不改动。delta_mg 正为盘盈、负为盘亏、0 为账实相符。
+CREATE TABLE IF NOT EXISTS stocktake_adjustments (
+    id                   INTEGER PRIMARY KEY,
+    round_id             INTEGER NOT NULL REFERENCES stocktake_rounds(id),
+    round_batch_id       INTEGER NOT NULL
+        REFERENCES stocktake_round_batches(id),
+    production_batch_id  INTEGER NOT NULL
+        REFERENCES production_batches(id),
+    delta_mg             INTEGER NOT NULL,
+    request_id           TEXT,
+    created_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_st_adjust_batch
+    ON stocktake_adjustments(production_batch_id);
 """
 
 
@@ -485,44 +606,143 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE scores ADD COLUMN conflicted INTEGER NOT NULL "
             "DEFAULT 0")
+    idem_cols = {r["name"]
+                 for r in conn.execute("PRAGMA table_info(idempotency_keys)")}
+    if "owner_user_id" not in idem_cols:
+        # Stocktake writes bind a request number to the authenticated person so
+        # reusing someone else's number with a copied payload is rejected.
+        conn.execute(
+            "ALTER TABLE idempotency_keys ADD COLUMN owner_user_id INTEGER")
     conn.execute("PRAGMA user_version = 1")
+    backfill_op_journal(conn)
+
+
+# Default weighing staff for the stocktake feature (role `weigher`).
+DEFAULT_WEIGHERS = [
+    ("weigh1", "称量员·王秤", "weigh123"),
+    ("weigh2", "称量员·李秤", "weigh123"),
+    ("weigh3", "称量员·赵秤", "weigh123"),
+]
+
+
+def ensure_default_weighers(conn: sqlite3.Connection) -> None:
+    """Idempotently provision the seeded weighers (also on old databases)."""
+    now = utcnow()
+    for username, display_name, password in DEFAULT_WEIGHERS:
+        exists = conn.execute(
+            "SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
+        if exists is not None:
+            continue
+        salt, digest = hash_password(password)
+        conn.execute(
+            """INSERT INTO users(username, display_name, roles, submitter_id,
+                                 password_salt, password_hash, token, created_at)
+               VALUES (?, ?, 'weigher', NULL, ?, ?, ?, ?)""",
+            (username, display_name, salt, digest,
+             secrets.token_hex(24), now))
+
+
+def backfill_op_journal(conn: sqlite3.Connection) -> None:
+    """Import loose-tea movements recorded before the op journal existed.
+
+    Every historical pick line, whole-package return line and consignment sale
+    becomes one ``op_journal`` row with a stable ``legacy_*`` op_ref so the
+    backfill is idempotent and new hooked writes never double count.  Backfilled
+    rows all precede post-upgrade ticket sequences; stocktake intervals only
+    contain operations accepted after the upgrade, which are journaled live.
+    """
+    def has_ref(ref: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM op_journal WHERE op_ref=? LIMIT 1", (ref,)
+        ).fetchone() is not None
+
+    # Consignment actual sales decrease loose tea (refunds do not).
+    for r in conn.execute(
+            "SELECT id, production_batch_id, sold_mg, created_at "
+            "FROM consignment_sales ORDER BY id"):
+        ref = f"legacy_sale:{r['id']}"
+        if not has_ref(ref):
+            conn.execute(
+                """INSERT INTO op_journal(op_kind, op_ref, batch_id,
+                     delta_mg, request_id, detail_json, created_at)
+                   VALUES ('consignment_sale', ?, ?, ?, NULL,
+                           '{"backfilled": true}', ?)""",
+                (ref, r["production_batch_id"], -int(r["sold_mg"]),
+                 r["created_at"] or utcnow()))
+
+    # Pick lines leave bulk at pick creation (one journal row per line).
+    for r in conn.execute(
+            """SELECT ppl.id AS line_id, ppl.production_batch_id,
+                      ppl.amount_mg, pp.created_at AS created_at
+               FROM pick_package_lines ppl
+               JOIN pick_packages pp ON pp.id = ppl.package_id
+               ORDER BY ppl.id"""):
+        ref = f"legacy_pick_line:{r['line_id']}"
+        if not has_ref(ref):
+            conn.execute(
+                """INSERT INTO op_journal(op_kind, op_ref, batch_id,
+                     delta_mg, request_id, detail_json, created_at)
+                   VALUES ('pick', ?, ?, ?, NULL,
+                           '{"backfilled": true}', ?)""",
+                (ref, r["production_batch_id"], -int(r["amount_mg"]),
+                 r["created_at"] or utcnow()))
+
+    # Whole-package returns put every line of the package back into bulk.
+    for r in conn.execute(
+            """SELECT pr.id AS return_id, pr.created_at AS created_at,
+                      ppl.id AS line_id, ppl.production_batch_id,
+                      ppl.amount_mg
+               FROM pick_returns pr
+               JOIN pick_package_lines ppl ON ppl.package_id = pr.package_id
+               ORDER BY pr.id, ppl.id"""):
+        ref = f"legacy_return_line:{r['return_id']}:{r['line_id']}"
+        if not has_ref(ref):
+            conn.execute(
+                """INSERT INTO op_journal(op_kind, op_ref, batch_id,
+                     delta_mg, request_id, detail_json, created_at)
+                   VALUES ('package_return', ?, ?, ?, NULL,
+                           '{"backfilled": true}', ?)""",
+                (ref, r["production_batch_id"], int(r["amount_mg"]),
+                 r["created_at"] or utcnow()))
 
 
 def seed_data(conn: sqlite3.Connection) -> None:
     """Create default roles/users and submitters if the database is empty."""
     init_schema(conn)
-    if conn.execute("SELECT COUNT(*) FROM submitters").fetchone()[0]:
-        return
-    now = utcnow()
-    submitters = [
-        ("S01", "甲山作坊"),
-        ("S02", "乙山作坊"),
-        ("S03", "丙山作坊"),
-    ]
-    for code, name in submitters:
-        conn.execute(
-            "INSERT INTO submitters(code, name, created_at) VALUES (?,?,?)",
-            (code, name, now),
-        )
-    sub_ids = {
-        code: conn.execute("SELECT id FROM submitters WHERE code=?", (code,)).fetchone()[0]
-        for code, _ in submitters
-    }
+    if conn.execute("SELECT COUNT(*) FROM submitters").fetchone()[0] == 0:
+        now = utcnow()
+        submitters = [
+            ("S01", "甲山作坊"),
+            ("S02", "乙山作坊"),
+            ("S03", "丙山作坊"),
+        ]
+        for code, name in submitters:
+            conn.execute(
+                "INSERT INTO submitters(code, name, created_at) VALUES (?,?,?)",
+                (code, name, now),
+            )
+        sub_ids = {
+            code: conn.execute("SELECT id FROM submitters WHERE code=?", (code,)).fetchone()[0]
+            for code, _ in submitters
+        }
 
-    def add_user(username, display, roles, password, submitter_id=None):
-        salt, digest = hash_password(password)
-        conn.execute(
-            """INSERT INTO users(username, display_name, roles, submitter_id,
-                                 password_salt, password_hash, token, created_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (username, display, roles, submitter_id, salt, digest,
-             secrets.token_hex(24), now),
-        )
+        def add_user(username, display, roles, password, submitter_id=None):
+            salt, digest = hash_password(password)
+            conn.execute(
+                """INSERT INTO users(username, display_name, roles, submitter_id,
+                                     password_salt, password_hash, token, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (username, display, roles, submitter_id, salt, digest,
+                 secrets.token_hex(24), now),
+            )
 
-    add_user("admin", "站务管理员", "admin", "admin123")
-    for i in range(1, 6):
-        add_user(f"rev{i}", f"评审员{i}", "reviewer", "review123")
-    add_user("prod1", "生产方", "production", "prod123")
-    add_user("sub1", "甲山作坊账号", "submitter", "sub123", sub_ids["S01"])
-    add_user("sub2", "乙山作坊账号", "submitter", "sub123", sub_ids["S02"])
-    add_user("sub3", "丙山作坊账号", "submitter", "sub123", sub_ids["S03"])
+        add_user("admin", "站务管理员", "admin", "admin123")
+        for i in range(1, 6):
+            add_user(f"rev{i}", f"评审员{i}", "reviewer", "review123")
+        add_user("prod1", "生产方", "production", "prod123")
+        add_user("sub1", "甲山作坊账号", "submitter", "sub123", sub_ids["S01"])
+        add_user("sub2", "乙山作坊账号", "submitter", "sub123", sub_ids["S02"])
+        add_user("sub3", "丙山作坊账号", "submitter", "sub123", sub_ids["S03"])
+    # Weighers are provisioned on every database (including old ones upgraded
+    # in place) so the stocktake feature is usable without manual SQL.
+    ensure_default_weighers(conn)

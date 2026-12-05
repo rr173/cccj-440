@@ -59,6 +59,7 @@ from .services import (
     parse_grams_to_mg,
     require_role,
 )
+from .stocktake import record_movements
 from .tx import immediate_transaction
 
 # ---------------------------------------------------------------------------
@@ -705,6 +706,13 @@ class SettlementService:
                  request_id or None, note or "", utcnow()),
             )
             sale_id = cur.lastrowid
+            # Consignment actual sale reduces the batch's loose tea as one
+            # complete acceptance-ordered entry (refunds never restore weight).
+            record_movements(
+                self.conn, "consignment_sale",
+                f"consignment_sale:{sale_id}",
+                [(pb["id"], -sold_mg)], request_id=request_id,
+                detail={"sale_no": sale_no_clean})
             recompute_sale_allocation(
                 self.conn, sale_id, "sale_created", ref=request_id)
             return self.build_sale_view(

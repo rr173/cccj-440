@@ -27,6 +27,10 @@ python -m unittest discover -s tea_review/tests
 | 提交者（甲山） | `sub1` | `sub123` |
 | 提交者（乙山） | `sub2` | `sub123` |
 | 提交者（丙山） | `sub3` | `sub123` |
+| 称量人员（盘点） | `weigh1` / `weigh2` / `weigh3` | `weigh123` |
+
+`weigh1`（称量员·王秤）、`weigh2`（称量员·李秤）、`weigh3`（称量员·赵秤）
+为盘点功能种子账号，角色 `weigher`；站务也可用 `POST /weighers` 增开称量账号。
 
 ## 认证
 
@@ -62,6 +66,7 @@ curl -X POST http://127.0.0.1:8080/api/v1/auth/login \
 | 已投料事实保留、成品进复核 | 已投料则授权保持 `active`，生产批置 `in_recheck` 并建 `recheck_items`；历史过账提交者快照不回写 |
 | 旧评分不能偷偷换成新排名 | 排名快照 `rank_snapshots` 一次写入；揭盲后视图只读冻结 JSON，纠错不触旧轮次 |
 | 重启后按角色读盲评视图/生产名单/复核影响 | 全部状态在 SQLite；测试 `test_03_restart_preserves_role_views` 用新进程同库验证 |
+| 不停业散茶盘点：两人取号/读数、候选差额交集唯一才整轮过账 | `app/stocktake.py`（`op_journal.seq` 受理顺序、候选交集、原子过账、本人视图与请求编号防冒用）；测试 `test_stocktake*.py` 19 个 |
 
 ## 代销结算（Consignment settlement）
 
@@ -281,6 +286,182 @@ S03**，销售分账第 2 版把 6000 分归属转给丙山 → 之后对原 S01
 2000 分部分回单、S02 行全额回单 → 对账：S01 余额 **−6000 分**（应得 0、
 已到账 2000、未结 4000，负余额抵扣后续收入），S03 应得 6000，重启后数字不变。
 
+## 散茶盘点（Loose-tea stocktake）
+
+一边继续配货/代销，一边核对已生产批次**仍在散货里的茶**的账实差额。
+实现位于 `app/stocktake.py`（`StocktakeService`），所有写事务同样走
+`app/tx.py` 的进程写锁 + `BEGIN IMMEDIATE`，与评审/结算/领用共用一个
+串行化顺序；取号、出入账、过账的完整先后由全局受理日志 `op_journal.seq`
+（`INTEGER PRIMARY KEY AUTOINCREMENT`，在串行事务内赋值）还原。
+
+### 盘点模型与唯一差额判定
+
+- 站务用**盘点号**建轮次：选定若干**已生产批次**（`production_batches`）
+  和**恰好两名不同的 `weigher` 用户**；系统为「每批 × 每人」建一条指派
+  （`stocktake_assignments`，共 批数×2 条）。
+- 同一批可先后参加多轮，但**不能同时属于两个 `open` 轮次**
+  （建轮事务内校验，冲突返回 409 并指出未结盘点号）；过账（`posted`）或
+  作废（`canceled`）后释放。
+- 两名称量人员**本人在线**（Bearer 令牌 + 服务层归属校验）为每个指定批次
+  各取一次**开始号** `start` 和一次**结束号** `end`（`stocktake_tickets`，
+  `UNIQUE(assignment_id, kind)`，票号 `Q-<全局seq:08d>`）；两次取号必然
+  对应同一人、同一轮、同一批（指派即三元组）。
+- 随后每人每批**报一次**实际称到的全部散茶重量：`weight_mg` 为非负整数
+  毫克、**可以为 0**（也兼容 `weight_g` 克重字段）；报数可晚到、可在重启
+  后补报；第二次不同请求编号的报数 409。
+- 称量者只能访问自己的指派：`GET /my/stocktake-assignments` 与
+  `GET /stocktake-assignments/{id}` 只返回本人的票号/读数/轮次与批次号，
+  **不含理论库存、候选差额或对方读数**；访问他人指派返回 404。
+
+**候选差额。** 一次秤的物理时刻落在本人开始/结束取号之间，但具体赶在哪笔
+出入账之前不可知。设该批生产批重为 `T`，散茶变动事件流（`op_journal` 中
+`delta_mg <> 0` 的拣走/退回/代销实销/盘点调整行，按 `seq` 排序）在开始号
+受理点的累计账面量为 `B0`；区间内每个**完整操作**（同一 `op_ref` 的多行
+合并，如一张含两个批次明细的拣货单）受理后的累计量依次为 `B1…Bk`。
+该次读数 `W` 的候选差额集合为
+
+```
+D = { W - B0, W - B1, …, W - Bk }   # 去重整数毫克
+```
+
+两名称量员各得 `D_A`、`D_B`，每批共同候选 `C = D_A ∩ D_B`：
+
+| 共同候选 | 判定 | 含义 | 能否过账 |
+| --- | --- | --- | --- |
+| `C = ∅` | `contradiction` | 两份读数称量矛盾 | 否 |
+| `|C| ≥ 2` | `ambiguous` | 多个差额都能解释，无法定量 | 否 |
+| `C = {d}` 且 `当前账面散茶 + d ≥ 0` | `unique` | 唯一差额（正盘盈/负盘亏/0 相符） | 是 |
+| `C = {d}` 但修正后当前散茶 `< 0` | `negative` | 盘亏超过现存散茶 | 否 |
+
+`当前账面散茶` 与领用/代销同一口径：
+`批重 − 代销累计实销 − 在包(拣好/暂扣) − 已交运 + 已过账盘点调整`
+（`loose_book_mg` / `RequisitionService.bulk_available`）。
+
+**整轮原子过账。** 只有轮内**每一批**都 `unique` 且修正后非负、且取号读数
+齐全，`POST /stocktake-rounds/{id}/post` 才在一个事务内为每批写一条
+`stocktake_adjustments`（带符号差额）+ `op_journal` 调整行、冻结每批
+`judgment_json` 与轮次 `post_json`（原始读数、两份候选、共同候选、
+`common_matches` 对齐到具体候选账面/出入账依据、实际过账差额），把轮次置为
+`posted`，并立即 `refresh_open_requests()` 按改后余量重判全部待拣单。
+任一批不满足：HTTP **409 `stocktake_not_postable`**，`error.details` 带
+每批具体原因（缺取号/缺报数/矛盾/多候选/修正为负），事务回滚，**任何批都
+不改账**。站务可 `POST .../cancel` 作废未结轮次后重建重盘。结案后
+`GET /stocktake-rounds/{id}` 返回冻结判断与过账回执，可查原始读数、
+判断依据、区间出入账依据和实际过账差额。
+
+### 散茶口径（与既有业务的联动）
+
+- **减少散茶**：拣货出库（`pick`，按拣货明细毫克）、代销实销
+  （`consignment_sale.sold_mg`）。
+- **增加散茶**：拣货包整包退回（`package_return`，按包内明细回补）。
+- **不改变散茶实重**：拣好包交运（拣出时已扣，交运只是在途→已交运桶位
+  迁移）、代销退款（不恢复可售重量）、成品复核开/关（只改
+  `production_batches.status` 与配货范围）。
+- **复核中的散茶照常参加称量与盘点**（`loose_book_mg` 不把复核批清零），
+  但领用配货视图 `bulk_available(apply_recheck=True)` 仍对复核批报 0，
+  不可用于配货。
+- 过账差额**只**写 `stocktake_adjustments` 调整该批散茶余量；原生产重量
+  `total_mg`、`pick_packages`/`pick_package_lines`/`pick_returns`/
+  `ship_records`、`consignment_sales`/退款与分账单据全部照实保留；已拣、
+  已交运的包不因盘点改动。盘亏后代销库存校验（`sale_admissibility`）与
+  待拣最大流配货自动使用改后余量，盘亏可把原可配待拣单判为缺货；盘盈则
+  释放余量。
+
+### 请求编号幂等与并发还原
+
+- 盘点所有新写入口（建轮/增称量员/取号/报数/过账/作废）接受 body
+  `request_id` 或 `Idempotency-Key`/`X-Request-Id` 头；幂等记录在共享
+  `idempotency_keys` 上并新增 `owner_user_id` 列（旧库 `ALTER` 加法迁移），
+  规范化哈希的信封包含 `scope + 办理人 user_id + 内容`：
+  - 同编号 + 同一人 + 同内容重放 → 返回**首次回执**（存于
+    `response_json`），不重复取号/报数/过账；
+  - 同编号改内容 → 409；
+  - 同编号被**他人**重送（含照搬他人指派内容）→ 409「冒用他人请求编号」。
+- 取号、出入账（拣/退/销在各自写事务内追加 `op_journal`）、盘点过账并发
+  时，全部写操作在进程写锁内以 `BEGIN IMMEDIATE` 串行；`op_journal.seq`
+  的赋值顺序即完整操作的受理顺序，候选区间按 `start.seq < 事件.seq <
+  end.seq` 还原，任意交错等价于某个完整先后顺序。
+- 全部状态在 SQLite；新表均为 `CREATE TABLE IF NOT EXISTS` 加法迁移，
+  `init_schema` 还会把旧库已有的拣货明细/退回/代销销售回填为
+  `legacy_*` 日志行（幂等），并补建 `weigh1..3` 账号；旧库可继续办业务，
+  重启后可补报称量、查原盘点（HTTP 测试 `test_03` 用新进程同库验证）。
+
+### 盘点 HTTP 接口（前缀 `/api/v1`）
+
+```
+# 站务（admin）
+GET  /weighers                       # 称量人员目录（id/username/display_name）
+POST /weighers                       # {request_id?, username, display_name?, password?}
+POST /stocktake-rounds               # {request_id?, stocktake_no?|round_no?, note?,
+                                     #  production_batch_ids:[id...],
+                                     #  weigher_ids:[wId,wId] 恰好两名不同}
+GET  /stocktake-rounds               # ?status=open|posted|canceled（含 postable/reasons）
+GET  /stocktake-rounds/{id}          # 本轮资料：每批两份读数候选、共同候选、
+                                     # common_matches 对齐依据、区间出入账证据、
+                                     # 过账后返回冻结 judgment/posting
+POST /stocktake-rounds/{id}/post     # {request_id?} 整轮过账；不可过账 409 + error.details
+POST /stocktake-rounds/{id}/cancel   # {request_id?, reason?} 作废未结轮次
+
+# 称量人员（weigher，仅本人指派）
+GET  /my/stocktake-assignments       # 我的全部指派（不含对方读数/理论库存）
+GET  /stocktake-assignments/{id}     # 本人单条指派视图
+POST /stocktake-assignments/{id}/tickets
+                                     # {request_id?, kind:"start"|"end"}
+POST /stocktake-assignments/{id}/start-ticket   # 等价快捷路径
+POST /stocktake-assignments/{id}/end-ticket
+POST /stocktake-assignments/{id}/reading
+                                     # {request_id?, weight_mg: 非负整数} 或 {weight_g}
+# 轮次+批次嵌套路径（办理令牌本人的指派）
+POST /stocktake-rounds/{round_id}/batches/{batch_id}/tickets
+                                     # {request_id?, kind}
+POST /stocktake-rounds/{round_id}/batches/{batch_id}/reading
+                                     # {request_id?, weight_mg|weight_g}
+```
+
+同义资源/动作别名（便于不同调用习惯）：`/stocktakes` 等价
+`/stocktake-rounds`；`/post` 另有 `/commit`、`/close`、`/complete`；
+`/cancel` 另有 `/void`；报数另有 `/readings`、`/report`；取号另有
+`/tickets/start`、`/tickets/end`；`GET /my/stocktakes` 等价
+`/my/stocktake-assignments`。
+
+角色门禁：轮次管理与 `/weighers` 仅 `admin`（`weigher`/`reviewer`/
+`submitter` 访问 403）；取号/报数/本人指派仅 `weigher` 且服务层强制归属，
+`admin` 也不代办取号；未登录 401。
+
+### 头号场景：拣走又退回合出唯一 −12 g 并影响后续领用
+
+1000 g 正式批 `PB`（账面 1,000,000 mg，真实盘亏 12 g）。建轮指定
+`weigh1`、`weigh2`：
+
+1. 两人先取开始号（`seq=3/4`）；
+2. 300 g 领用单拣货 `PK-STOCK`（事件 `pick −300,000`，账面 1,000,000→
+   700,000），随后整包退回（`package_return +300,000`，→1,000,000）；
+3. 两人取结束号（`seq=7/8`）并报数：**weigh1 报 988,000 mg**（秤在退回后，
+   对齐 1000 g 候选量 → 候选差额 `{−12,000, +288,000}`）；
+   **weigh2 报 688,000 mg**（秤在拣走后，对齐 700 g 候选量 →
+   `{−312,000, −12,000}`）；
+4. 共同候选交集 **`{−12,000}`** 唯一 → 过账，该批散茶 1,000,000 →
+   **988,000 mg**；
+5. 过账前登记的 990 g 领用单当时 `allocatable`，过账触发重判后变为
+   **`waiting`（缺货）**；`/requisitions/suggestions` 中该批余量 988 g；
+   990 g 代销登记被 409（散货不足），988 g 领用单仍 `allocatable` 并可
+   足额拣货；结案后冻结资料可查两份原始读数与 `−12,000` 实际过账差额。
+
+可运行示例与测试：
+
+```bash
+# 端到端 HTTP 业务示例（临时库 + 随机端口，打印全过程并断言）
+python3 -m tea_review.stocktake_demo
+
+# curl 版完整调用脚本（先按脚本头注释启动 8080 服务）
+bash tea_review/examples/stocktake_curl.sh
+
+# 盘点专项测试（服务层 15 个 + 真实 HTTP 4 个，含头号场景、矛盾/歧义/
+# 负值整轮拒绝、多批原子性、归属与请求编号安全、重启补报、并发建轮/重放）
+python3 -m unittest tea_review.tests.test_stocktake \
+                    tea_review.tests.test_stocktake_http -v
+```
+
 ## 轮次生命周期
 
 ```
@@ -329,13 +510,23 @@ GET  /requisitions/suggestions  GET /requisitions/{id}
 POST /requisitions/{id}/cancel  POST /requisitions/{id}/picks
 GET  /pick-packages  GET /pick-returns  GET /shipments
 POST /pick-packages/{id}/return  POST /pick-packages/{id}/ship
+
+# 散茶盘点（详见下文「散茶盘点」一节）
+GET  /weighers  POST /weighers
+POST /stocktake-rounds  GET /stocktake-rounds  GET /stocktake-rounds/{id}
+POST /stocktake-rounds/{id}/post | /cancel
+POST /stocktake-rounds/{id}/batches/{bid}/tickets | /reading
+GET  /my/stocktake-assignments  GET /stocktake-assignments/{id}
+POST /stocktake-assignments/{id}/tickets | /start-ticket | /end-ticket | /reading
 ```
 
 ## 测试
 
-共 66 个测试：既有评审 17 个、代销结算 21 个（`test_settlement.py` 17 个
-服务层、`test_settlement_http.py` 4 个 HTTP），新增门店试饮领用 28 个
-（`test_requisition.py` 24 个服务层、`test_requisition_http.py` 4 个 HTTP）。
+共 85 个测试：既有评审 17 个、代销结算 21 个（`test_settlement.py` 17 个
+服务层、`test_settlement_http.py` 4 个 HTTP）、门店试饮领用 28 个
+（`test_requisition.py` 24 个服务层、`test_requisition_http.py` 4 个 HTTP）、
+散茶盘点 19 个（`test_stocktake.py` 15 个服务层、`test_stocktake_http.py`
+4 个真实 HTTP）。
 
 ```bash
 python3 -m unittest discover -s tea_review/tests -v
@@ -347,6 +538,10 @@ python3 -m unittest tea_review.tests.test_settlement \
 # 只跑门店试饮领用专项
 python3 -m unittest tea_review.tests.test_requisition \
                     tea_review.tests.test_requisition_http -v
+
+# 只跑散茶盘点专项（含拣走又退回唯一差额头号场景、重启补报、并发）
+python3 -m unittest tea_review.tests.test_stocktake \
+                    tea_review.tests.test_stocktake_http -v
 ```
 
 ## 目录
@@ -358,15 +553,20 @@ tea_review/
 ├── seed_demo.py               # 评审主流程端到端演示（服务层）
 ├── settlement_demo.py         # 代销结算 HTTP 调用示例（含头号业务过程断言）
 ├── requisition_demo.py        # 门店试饮领用 HTTP 调用示例（早单换批/复核暂扣）
+├── stocktake_demo.py          # 散茶盘点 HTTP 示例（拣走又退回合出唯一 -12g 并影响领用）
 ├── examples/
 │   ├── settlement_curl.sh     # 结算接口 curl 调用脚本（可直接运行）
-│   └── requisition_curl.sh    # 领用接口 curl 调用脚本（可直接运行）
+│   ├── requisition_curl.sh    # 领用接口 curl 调用脚本（可直接运行）
+│   └── stocktake_curl.sh      # 盘点接口 curl 调用脚本（可直接运行）
 ├── app/
-│   ├── db.py                  # SQLite schema、迁移、口令哈希（含结算/领用全部表）
+│   ├── db.py                  # SQLite schema、迁移、口令哈希（含结算/领用/盘点全部表、
+│   │                          #   op_journal 受理日志与旧库回填、称量员种子）
 │   ├── tx.py                  # 进程写锁 + BEGIN IMMEDIATE 串行事务
 │   ├── services.py            # 评审业务规则（事务、过账、排名、冻结、纠错/复核）
 │   ├── settlement.py          # 代销结算：分账算法、幂等、指令/回单/撤销、对账
 │   ├── requisition.py         # 门店领用：最大流配货、拣货/退回/交运、复核暂扣、共用重量
+│   ├── stocktake.py           # 散茶盘点：取号/读数、候选差额交集、整轮原子过账、
+│   │                          #   op_journal 顺序还原、本人视图、请求编号归属防冒用
 │   └── server.py              # 标准库 HTTP 路由与角色门禁
 └── tests/
     ├── helpers.py
@@ -375,5 +575,9 @@ tea_review/
     ├── test_settlement.py        # 17 个结算服务层测试（分账/幂等/并发/重启）
     ├── test_settlement_http.py   # 4 个结算 HTTP 测试（门禁/幂等/头号场景/并发）
     ├── test_requisition.py       # 24 个领用服务层测试（最大流/拣货/退回/复核/共用重量/并发/重启）
-    └── test_requisition_http.py  # 4 个领用 HTTP 测试（门禁/幂等/早单换批/复核暂扣含重启）
+    ├── test_requisition_http.py  # 4 个领用 HTTP 测试（门禁/幂等/早单换批/复核暂扣含重启）
+    ├── test_stocktake.py         # 15 个盘点服务层测试（候选交集/矛盾歧义负值/原子性/
+    │                             #   归属幂等/复核联动/重启补报/并发建轮/旧库升级）
+    └── test_stocktake_http.py    # 4 个盘点 HTTP 测试（门禁/拣退头号场景+下游/
+                                  #   重启补报/矛盾歧义作废+并发）
 ```

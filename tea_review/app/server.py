@@ -18,6 +18,7 @@ from . import db
 from .services import ApiError, Service
 from .settlement import SettlementService
 from .requisition import RequisitionService
+from .stocktake import StocktakeService
 
 Handler = Callable[["ApiHandler", dict, dict], object]
 
@@ -109,6 +110,64 @@ ROUTES: list[tuple[str, re.Pattern, str, Optional[tuple[str, ...]]]] = [
     ("GET", r"/shipments$", "shipment_list", ("admin",)),
     ("POST", r"/pick-packages/(\d+)/return$", "pick_return", ("admin",)),
     ("POST", r"/pick-packages/(\d+)/ship$", "pick_ship", ("admin",)),
+
+    # ----- 散茶盘点（stocktake） -----------------------------------------
+    # 站务：盘点轮次/批次/两名称量人员、查本轮资料、整轮过账、作废；
+    # 称量人员（weigher）：只办理指派给自己的取号与读数，只看本人记录。
+    ("GET", r"/weighers$", "st_weigher_list", ("admin",)),
+    ("POST", r"/weighers$", "st_weigher_create", ("admin",)),
+
+    ("POST", r"/stocktake-rounds$", "st_round_create", ("admin",)),
+    ("GET", r"/stocktake-rounds$", "st_round_list", ("admin",)),
+    ("GET", r"/stocktake-rounds/(\d+)$", "st_round_detail", ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/post$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/commit$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/close$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/complete$", "st_round_post",
+     ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/cancel$", "st_round_cancel",
+     ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/void$", "st_round_cancel",
+     ("admin",)),
+    ("POST", r"/stocktake-rounds/(\d+)/batches/(\d+)/tickets$",
+     "st_nested_ticket", ("weigher",)),
+    ("POST", r"/stocktake-rounds/(\d+)/batches/(\d+)/reading$",
+     "st_nested_reading", ("weigher",)),
+    ("POST", r"/stocktake-rounds/(\d+)/batches/(\d+)/report$",
+     "st_nested_reading", ("weigher",)),
+
+    # /stocktakes 作为盘点轮次的同义资源路径
+    ("POST", r"/stocktakes$", "st_round_create", ("admin",)),
+    ("GET", r"/stocktakes$", "st_round_list", ("admin",)),
+    ("GET", r"/stocktakes/(\d+)$", "st_round_detail", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/post$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/commit$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/close$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/complete$", "st_round_post", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/cancel$", "st_round_cancel", ("admin",)),
+    ("POST", r"/stocktakes/(\d+)/void$", "st_round_cancel", ("admin",)),
+
+    ("GET", r"/my/stocktake-assignments$", "st_my_assignments",
+     ("weigher",)),
+    ("GET", r"/my/stocktakes$", "st_my_assignments", ("weigher",)),
+    ("GET", r"/stocktake-assignments/(\d+)$", "st_assignment_detail",
+     ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/tickets$", "st_ticket",
+     ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/tickets/start$",
+     "st_start_ticket", ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/tickets/end$",
+     "st_end_ticket", ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/start-ticket$",
+     "st_start_ticket", ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/end-ticket$",
+     "st_end_ticket", ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/reading$", "st_reading",
+     ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/readings$", "st_reading",
+     ("weigher",)),
+    ("POST", r"/stocktake-assignments/(\d+)/report$", "st_reading",
+     ("weigher",)),
 ]
 
 
@@ -133,8 +192,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_error(self, err: ApiError) -> None:
-        self._send(err.status,
-                   {"error": {"code": err.code, "message": err.message}})
+        body = {"code": err.code, "message": err.message}
+        if getattr(err, "details", None) is not None:
+            body["details"] = err.details
+        self._send(err.status, {"error": body})
 
     def _read_body(self) -> dict:
         length = int(self.headers.get("Content-Length") or 0)
@@ -462,6 +523,76 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return rq.ship_package(
                     user, package_id=ids[0], request_id=request_id,
                     note=body.get("note", ""))
+
+        # ----- 散茶盘点（stocktake） ---------------------------------------
+        if name.startswith("st_"):
+            st = StocktakeService(svc.conn)
+            if name == "st_weigher_list":
+                return st.list_weighers(user)
+            if name == "st_weigher_create":
+                body_fields(body, "username")
+                return st.create_weigher(
+                    user, username=body["username"],
+                    display_name=body.get("display_name"),
+                    password=body.get("password"),
+                    request_id=request_id)
+            if name == "st_round_create":
+                return st.create_round(
+                    user,
+                    stocktake_no=body.get("stocktake_no")
+                    or body.get("round_no"),
+                    note=body.get("note", ""),
+                    production_batch_ids=(
+                        body.get("production_batch_ids")
+                        or body.get("batch_ids") or []),
+                    weigher_ids=(body.get("weigher_ids")
+                                 or body.get("weigher_user_ids")
+                                 or body.get("weighers") or []),
+                    request_id=request_id)
+            if name == "st_round_list":
+                return st.list_rounds(user, status=query.get("status"))
+            if name == "st_round_detail":
+                return st.round_detail(user, ids[0])
+            if name == "st_round_post":
+                return st.post_round(user, ids[0], request_id=request_id)
+            if name == "st_round_cancel":
+                return st.cancel_round(
+                    user, ids[0], request_id=request_id,
+                    reason=body.get("reason", ""))
+            if name == "st_nested_ticket":
+                return st.take_ticket(
+                    user, round_id=ids[0], batch_id=ids[1],
+                    kind=body.get("kind") or body.get("ticket_kind")
+                    or body.get("type"),
+                    request_id=request_id)
+            if name == "st_nested_reading":
+                return st.report_reading(
+                    user, round_id=ids[0], batch_id=ids[1],
+                    weight_mg=body.get("weight_mg"),
+                    weight_g=body.get("weight_g"),
+                    request_id=request_id)
+            if name in ("st_my_assignments", "st_my_stocktakes"):
+                return st.my_assignments(user)
+            if name == "st_assignment_detail":
+                return st.assignment_detail(user, ids[0])
+            if name == "st_ticket":
+                return st.take_ticket(
+                    user, assignment_id=ids[0],
+                    kind=body.get("kind") or body.get("ticket_kind")
+                    or body.get("type"),
+                    request_id=request_id)
+            if name == "st_start_ticket":
+                return st.take_ticket(user, assignment_id=ids[0],
+                                      kind="start", request_id=request_id)
+            if name == "st_end_ticket":
+                return st.take_ticket(user, assignment_id=ids[0],
+                                      kind="end", request_id=request_id)
+            if name in ("st_reading", "st_readings"):
+                return st.report_reading(
+                    user, assignment_id=ids[0],
+                    weight_mg=body.get("weight_mg"),
+                    weight_g=body.get("weight_g"),
+                    request_id=request_id)
 
         raise ApiError(500, "internal_error", f"unhandled route {name}")
 

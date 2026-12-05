@@ -33,11 +33,14 @@ GRAMS = 1000  # mg per gram
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str,
+                 details: Optional[dict] = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        # Optional structured payload (e.g. per-batch stocktake reasons).
+        self.details = details
 
 
 def not_found(msg: str = "not found") -> ApiError:
