@@ -229,6 +229,130 @@ CREATE TABLE IF NOT EXISTS recheck_items (
     resolved_at         TEXT,
     UNIQUE(source_correction_id, production_batch_id)
 );
+
+-- =====================================================================
+-- 代销结算（consignment settlement）
+-- 站务替作坊销售正式生产的拼配茶：销售/退款登记、按实际投料分账、
+-- 付款指令、银行回单、余款撤销、请求幂等。
+-- 金额一律整数分（cents），重量一律整数毫克（mg）。
+-- =====================================================================
+
+-- 新写操作的请求编号幂等记录：同号同内容返回原结果，同号异内容拒绝。
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    request_id    TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    request_hash  TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+-- 代销销售单：一张单对应一个已存在的正式生产批；同一成品批可分次销售。
+CREATE TABLE IF NOT EXISTS consignment_sales (
+    id                  INTEGER PRIMARY KEY,
+    sale_no             TEXT NOT NULL UNIQUE,          -- 销售单号
+    production_batch_id INTEGER NOT NULL REFERENCES production_batches(id),
+    sold_mg             INTEGER NOT NULL,              -- 本单售出重量（毫克，正数）
+    received_cents      INTEGER NOT NULL,              -- 本单实收金额（分，正数）
+    request_id          TEXT,                          -- 登记时的请求编号（审计）
+    note                TEXT,
+    current_run_id      INTEGER,                       -- 最新分账版本 allocation_runs.id
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consign_sales_batch
+    ON consignment_sales(production_batch_id);
+
+-- 售后退款单：按退款单号登记同笔销售的部分/全额退款；
+-- 累计退款 <= 实收；退款不恢复可售重量。
+CREATE TABLE IF NOT EXISTS sale_refunds (
+    id           INTEGER PRIMARY KEY,
+    refund_no    TEXT NOT NULL UNIQUE,                 -- 退款单号
+    sale_id      INTEGER NOT NULL REFERENCES consignment_sales(id),
+    amount_cents INTEGER NOT NULL,
+    request_id   TEXT,
+    note         TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sale_refunds_sale ON sale_refunds(sale_id);
+
+-- 分账重算版本：销售登记 / 退款 / 原料来源更正各生成一版，逐版可审计。
+CREATE TABLE IF NOT EXISTS allocation_runs (
+    id        INTEGER PRIMARY KEY,
+    sale_id   INTEGER NOT NULL REFERENCES consignment_sales(id),
+    version   INTEGER NOT NULL,                        -- 同一销售内从 1 递增
+    net_cents INTEGER NOT NULL,                        -- 本版基数 = 实收 - 累计退款
+    reason    TEXT NOT NULL,                           -- sale_created|refund|source_correction
+    ref       TEXT,                                    -- 关联请求编号/更正编号
+    created_at TEXT NOT NULL,
+    UNIQUE(sale_id, version)
+);
+
+-- 分账明细：某一版下每个实际投料原茶批分得的整数分，
+-- payee_submitter_id 记录该版重算时原茶批当前登记的提交者（归属）。
+CREATE TABLE IF NOT EXISTS allocation_lines (
+    id                 INTEGER PRIMARY KEY,
+    run_id             INTEGER NOT NULL REFERENCES allocation_runs(id),
+    sale_id            INTEGER NOT NULL REFERENCES consignment_sales(id),
+    batch_id           INTEGER NOT NULL REFERENCES raw_batches(id),
+    amount_cents       INTEGER NOT NULL,
+    payee_submitter_id INTEGER NOT NULL REFERENCES submitters(id),
+    UNIQUE(run_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_alloc_lines_run ON allocation_lines(run_id);
+CREATE INDEX IF NOT EXISTS idx_alloc_lines_sale ON allocation_lines(sale_id);
+CREATE INDEX IF NOT EXISTS idx_alloc_lines_payee ON allocation_lines(payee_submitter_id);
+
+-- 付款指令：一次可包含多家作坊，逐家指定正数金额。
+CREATE TABLE IF NOT EXISTS payment_instructions (
+    id             INTEGER PRIMARY KEY,
+    instruction_no TEXT NOT NULL UNIQUE,              -- 指令单号
+    request_id     TEXT,
+    note           TEXT,
+    created_by     INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL
+);
+
+-- 指令行：指定收款作坊（发出时的原收款人，后续来源更正不改写）。
+CREATE TABLE IF NOT EXISTS payment_instruction_items (
+    id             INTEGER PRIMARY KEY,
+    instruction_id INTEGER NOT NULL REFERENCES payment_instructions(id),
+    submitter_id   INTEGER NOT NULL REFERENCES submitters(id),
+    amount_cents   INTEGER NOT NULL,                   -- 指令金额（分，正数）
+    canceled_cents INTEGER NOT NULL DEFAULT 0,         -- 已撤销的未到账余款
+    created_at     TEXT NOT NULL,
+    UNIQUE(instruction_id, submitter_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pii_instruction
+    ON payment_instruction_items(instruction_id);
+CREATE INDEX IF NOT EXISTS idx_pii_submitter
+    ON payment_instruction_items(submitter_id);
+
+-- 银行到账回单：按原指令项登记，可分次；始终记给原收款人。
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    id           INTEGER PRIMARY KEY,
+    receipt_no   TEXT NOT NULL UNIQUE,                 -- 回单号
+    item_id      INTEGER NOT NULL REFERENCES payment_instruction_items(id),
+    submitter_id INTEGER NOT NULL REFERENCES submitters(id), -- 冗余原收款人
+    amount_cents INTEGER NOT NULL,
+    arrived_at   TEXT,                                 -- 银行到账日期（可选）
+    request_id   TEXT,
+    note         TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_receipts_item ON bank_receipts(item_id);
+CREATE INDEX IF NOT EXISTS idx_bank_receipts_submitter
+    ON bank_receipts(submitter_id);
+
+-- 指令项尚未到账余款的撤销记录（撤销不改变已到账金额）。
+CREATE TABLE IF NOT EXISTS instruction_cancellations (
+    id           INTEGER PRIMARY KEY,
+    item_id      INTEGER NOT NULL REFERENCES payment_instruction_items(id),
+    amount_cents INTEGER NOT NULL,                     -- 本次撤销的余款（分）
+    request_id   TEXT,
+    reason       TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cancellations_item
+    ON instruction_cancellations(item_id);
 """
 
 
@@ -310,3 +434,4 @@ def seed_data(conn: sqlite3.Connection) -> None:
     add_user("prod1", "生产方", "production", "prod123")
     add_user("sub1", "甲山作坊账号", "submitter", "sub123", sub_ids["S01"])
     add_user("sub2", "乙山作坊账号", "submitter", "sub123", sub_ids["S02"])
+    add_user("sub3", "丙山作坊账号", "submitter", "sub123", sub_ids["S03"])

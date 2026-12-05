@@ -16,6 +16,7 @@ from typing import Callable, Optional
 
 from . import db
 from .services import ApiError, Service
+from .settlement import SettlementService
 
 Handler = Callable[["ApiHandler", dict, dict], object]
 
@@ -73,6 +74,25 @@ ROUTES: list[tuple[str, re.Pattern, str, Optional[tuple[str, ...]]]] = [
     ("GET", r"/corrections$", "list_corrections", ("admin", "production")),
     ("GET", r"/rechecks$", "recheck_list", ("admin", "production")),
     ("POST", r"/rechecks/(\d+)/resolve$", "resolve_recheck", ("admin",)),
+
+    # ----- consignment settlement (代销结算) -----------------------------
+    ("POST", r"/consignment/sales$", "settle_register_sale", ("admin",)),
+    ("GET", r"/consignment/sales$", "settle_list_sales", ("admin",)),
+    ("GET", r"/consignment/sales/(\d+)$", "settle_sale_detail", ("admin",)),
+    ("POST", r"/consignment/refunds$", "settle_register_refund", ("admin",)),
+    ("GET", r"/consignment/refunds$", "settle_list_refunds", ("admin",)),
+
+    ("POST", r"/payment-instructions$", "settle_issue_instruction", ("admin",)),
+    ("GET", r"/payment-instructions$", "settle_list_instructions", ("admin",)),
+    ("GET", r"/payment-instructions/(\d+)$", "settle_instruction_detail",
+     ("admin",)),
+    ("POST", r"/bank-receipts$", "settle_register_receipt", ("admin",)),
+    ("GET", r"/bank-receipts$", "settle_list_receipts", ("admin",)),
+    ("POST", r"/payment-instruction-items/(\d+)/cancel$",
+     "settle_cancel_item", ("admin",)),
+
+    ("GET", r"/settlement/workshops$", "settle_workshops", ("admin",)),
+    ("GET", r"/my/settlement$", "settle_my", ("submitter",)),
 ]
 
 
@@ -127,7 +147,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._dispatch("POST")
 
     def _dispatch(self, method: str) -> None:
-        conn = db.connect(self.db_path)
+        # Prefer the db path bound to this server instance so that multiple
+        # servers (e.g. tests with isolated databases) can coexist in one
+        # process; fall back to the class-level injection used by run.py.
+        db_path = getattr(self.server, "db_path", "") or self.db_path
+        conn = db.connect(db_path)
         try:
             path = self.path.split("?", 1)[0]
             if path.startswith("/api/v1"):
@@ -147,6 +171,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = self._read_body() if method == "POST" else {}
             query = self._query_params()
 
+            # Idempotency request number: body field wins, otherwise the
+            # standard Idempotency-Key / X-Request-Id header.
+            request_id = None
+            if isinstance(body, dict):
+                request_id = body.get("request_id")
+            request_id = (request_id
+                          or self.headers.get("Idempotency-Key")
+                          or self.headers.get("X-Request-Id"))
+
             user = None
             if name not in ("login", "health"):
                 user = svc.authenticate_token(self._token())
@@ -160,7 +193,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                        f"requires one of roles: {', '.join(roles)}")
 
             result = self._call(svc, name, user, body, query,
-                                [int(g) for g in groups])
+                                [int(g) for g in groups], request_id)
             self._send(200, {"data": result})
         except ApiError as err:
             self._send_error(err)
@@ -177,7 +210,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in qs.items()}
 
     def _call(self, svc: Service, name: str, user, body: dict,
-              query: dict, ids: list[int]):
+              query: dict, ids: list[int],
+              request_id: Optional[str] = None):
         # ------------------------------------------------------------------
         if name == "health":
             return {"status": "ok", "service": "tea-review"}
@@ -296,6 +330,71 @@ class ApiHandler(BaseHTTPRequestHandler):
         if name == "resolve_recheck":
             return svc.resolve_recheck(user, ids[0], body.get("note", ""))
 
+        # ----- consignment settlement --------------------------------------
+        if name.startswith("settle_"):
+            st = SettlementService(svc.conn)
+            if name == "settle_register_sale":
+                body_fields(body, "sale_no", "production_batch_id",
+                            "sold_weight_g", "received_cents")
+                return st.register_sale(
+                    user,
+                    sale_no=body["sale_no"],
+                    production_batch_id=int(body["production_batch_id"]),
+                    sold_weight_g=body["sold_weight_g"],
+                    received_cents=body["received_cents"],
+                    request_id=request_id, note=body.get("note", ""))
+            if name == "settle_list_sales":
+                return st.list_sales(
+                    user,
+                    production_batch_id=int(query["production_batch_id"])
+                    if query.get("production_batch_id") else None)
+            if name == "settle_sale_detail":
+                return st.sale_detail(user, ids[0])
+            if name == "settle_register_refund":
+                body_fields(body, "refund_no", "sale_id", "amount_cents")
+                return st.register_refund(
+                    user,
+                    refund_no=body["refund_no"],
+                    sale_id=int(body["sale_id"]),
+                    amount_cents=body["amount_cents"],
+                    request_id=request_id, note=body.get("note", ""))
+            if name == "settle_list_refunds":
+                return st.list_refunds(
+                    user, sale_id=int(query["sale_id"])
+                    if query.get("sale_id") else None)
+            if name == "settle_issue_instruction":
+                body_fields(body, "items")
+                return st.issue_instruction(
+                    user, items=body["items"],
+                    instruction_no=body.get("instruction_no"),
+                    request_id=request_id, note=body.get("note", ""))
+            if name == "settle_list_instructions":
+                return st.list_instructions(user)
+            if name == "settle_instruction_detail":
+                return st.instruction_detail(user, ids[0])
+            if name == "settle_register_receipt":
+                body_fields(body, "item_id", "amount_cents")
+                return st.register_receipt(
+                    user, item_id=int(body["item_id"]),
+                    amount_cents=body["amount_cents"],
+                    receipt_no=body.get("receipt_no"),
+                    request_id=request_id, note=body.get("note", ""),
+                    arrived_at=body.get("arrived_at"))
+            if name == "settle_list_receipts":
+                return st.list_receipts(
+                    user,
+                    item_id=int(query["item_id"]) if query.get("item_id") else None,
+                    submitter_id=int(query["submitter_id"])
+                    if query.get("submitter_id") else None)
+            if name == "settle_cancel_item":
+                return st.cancel_item_remainder(
+                    user, item_id=ids[0], request_id=request_id,
+                    reason=body.get("reason", ""))
+            if name == "settle_workshops":
+                return st.workshop_reconciliation(user)
+            if name == "settle_my":
+                return st.my_settlement(user)
+
         raise ApiError(500, "internal_error", f"unhandled route {name}")
 
 
@@ -310,4 +409,9 @@ def build_server(host: str, port: int, db_path: str,
 
     _Server.verbose = verbose
     ApiHandler.db_path = db_path
-    return _Server((host, port), ApiHandler)
+    server = _Server((host, port), ApiHandler)
+    # Instance binding takes precedence over the shared class attribute and
+    # keeps each server pointed at its own database when several run in one
+    # process (test suites / embedded demos).
+    server.db_path = db_path
+    return server

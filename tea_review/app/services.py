@@ -27,6 +27,7 @@ import sqlite3
 from typing import Any, Optional
 
 from .db import utcnow
+from .tx import WRITE_LOCK
 
 GRAMS = 1000  # mg per gram
 
@@ -966,8 +967,18 @@ class Service:
         if new_submitter_id == batch["submitter_id"]:
             raise bad("new submitter is identical to the current one")
         now = utcnow()
+        # Serialize with the consignment settlement writes (sales/refunds/
+        # instructions/receipts/cancellations): the correction and the
+        # allocation transfer it triggers must share one total order with
+        # every concurrent ledger operation.
+        WRITE_LOCK.acquire()
         try:
-            self.conn.execute("BEGIN")
+            self.conn.execute("BEGIN IMMEDIATE")
+            # Re-read under the write lock so a concurrent correction cannot
+            # make the stale pre-lock snapshot the basis of this correction.
+            batch = self._get("raw_batches", batch_id)
+            if new_submitter_id == batch["submitter_id"]:
+                raise bad("new submitter is identical to the current one")
             cur = self.conn.execute(
                 """INSERT INTO source_corrections(batch_id, old_submitter_id,
                      new_submitter_id, reason, corrected_at, processed)
@@ -1065,10 +1076,16 @@ class Service:
                                  amount_mg, remaining_mg, is_reference)
                                VALUES (?,?,?,0,1)""",
                             (new_id, c["batch_id"], c["amount_mg"]))
+            # 代销结算：来源更正后，所有含该原茶批的销售按新归属重算分账，
+            # 应得款随归属转移（含此前已付过款的销售）。
+            from .settlement import recompute_for_correction
+            recompute_for_correction(self.conn, correction_id, batch_id)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
+        finally:
+            WRITE_LOCK.release()
         return dict(self._get("source_corrections", correction_id))
 
     def list_corrections(self, user) -> list[dict]:
